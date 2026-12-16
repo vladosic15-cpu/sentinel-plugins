@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -71,6 +72,30 @@ def _save_image(image, path: Path, note: str = "") -> bool:
     print(f"  OK   {path.name:32} {image.width()}x{image.height()}, "
           f"{size_kb} КБ{tail}")
     return True
+
+
+def _close_log_handlers():
+    """Закрывает файловые обработчики журнала перед удалением папки.
+
+    Журнал Sentinel OS пишется в файл и держит его открытым до конца
+    работы процесса, а Windows не удаляет папку, в которой есть открытый
+    файл. Без этого временная папка съёмки оставалась в %TEMP% после
+    каждого запуска.
+    """
+    try:
+        import logging
+
+        for name in ("Sentinel", "root"):
+            logger = logging.getLogger(name)
+            for handler in list(logger.handlers):
+                try:
+                    handler.close()
+                    logger.removeHandler(handler)
+                except Exception:
+                    pass
+        logging.shutdown()
+    except Exception:
+        pass
 
 
 def _plugin_files(only=None):
@@ -157,7 +182,7 @@ def _seed(app, plug, win=None):
             # строка не успела бы попасть в историю.
             _pump(app, 1150)
         return
-    _pump(app, 120)
+    _pump(app, 600)
 
 
 def main() -> int:
@@ -200,6 +225,22 @@ def main() -> int:
     for path in plugins:
         shutil.copy2(path, user_dir / path.name)
 
+    # Конфигурация для сессии съёмки. Главное здесь — выключенный
+    # сортировщик: программа запускает его вместе с окном, а работает он
+    # с НАСТОЯЩЕЙ папкой «Загрузки» пользователя. Снимок — это показ
+    # интерфейса, и наводить порядок в чужих файлах он не имеет права.
+    # Раньше сортировщик стартовал: файлов в «Загрузках» не оказалось,
+    # и обошлось, но полагаться на это нельзя.
+    (temp_root / "SentinelOS" / "config.json").write_text(
+        json.dumps({
+            "sorter_enabled": False,
+            "shade_enabled": False,
+            "terminal_open": False,
+            "inspector_open": False,
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
     print(f"Sentinel OS: {sentinel}")
     print(f"Временные данные: {temp_root}")
     print(f"Тема: {args.theme}, плагинов: {len(plugins)}\n")
@@ -234,8 +275,8 @@ def main() -> int:
         win.show()
         # Датчики опрашиваются раз в две секунды: без паузы строки панели
         # «Система» остались бы с прочерками.
-        for _ in range(3):
-            _pump(app, 700)
+        for _ in range(4):
+            _pump(app, 800)
 
         # ── 1. Страницы плагинов ────────────────────────────────────────
         print("Страницы плагинов")
@@ -353,7 +394,18 @@ def main() -> int:
     finally:
         # Временная папка со своим config.json удаляется: после снимков
         # в системе не остаётся ни настроек, ни данных плагинов.
-        shutil.rmtree(temp_root, ignore_errors=True)
+        #
+        # Перед удалением закрываем файловые обработчики журнала: файл
+        # sentinel.log остаётся открытым до конца работы процесса, и Windows
+        # не даёт удалить папку с ним (WinError 32). Раньше из-за этого
+        # папки копились в %TEMP%, а ошибка гасилась флагом ignore_errors.
+        _close_log_handlers()
+        try:
+            shutil.rmtree(temp_root)
+        except OSError as e:
+            print(f"\nВременную папку убрать не удалось: {temp_root}")
+            print(f"  ({e.__class__.__name__}: {e})")
+            print("  Её можно удалить вручную — программа уже закрыта.")
 
     print()
     if failed:

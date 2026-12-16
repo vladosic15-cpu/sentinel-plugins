@@ -472,6 +472,11 @@ class HardwareHudPlugin(SentinelPlugin):
 
         self._stop = threading.Event()
         self._hk_thread = None
+        # Признак демонстрационного режима. Ставится только инструментом
+        # снимков для README: на машине без датчика температуры плашка
+        # в кадре была бы без строки, и по снимку нельзя было бы понять,
+        # как она выглядит целиком. В работе всегда False.
+        self._demo = False
 
     # ── Жизненный цикл ──────────────────────────────────────────────────
     def on_load(self, app):
@@ -520,6 +525,10 @@ class HardwareHudPlugin(SentinelPlugin):
             return
 
         if name == "sensors_update":
+            if self._demo:
+                # В деморежиме данные датчиков не перезаписываем: живой
+                # опрос каждые две секунды стёр бы подготовленные строки.
+                return
             snap = data.get("snapshot")
             if snap is None:
                 return
@@ -614,6 +623,28 @@ class HardwareHudPlugin(SentinelPlugin):
         else:
             self._destroy_hud()
             log.sys("[HUD] Оверлей выключен")
+
+    def screenshot_seed(self):
+        """Заполняет все строки для снимка в README.
+
+        На машине, где делается снимок, датчика температуры видеокарты
+        может не быть — тогда в кадре была бы половина плашки, и по ней
+        нельзя было бы понять, как она выглядит на машине с датчиком.
+        Значения подставляются только для кадра: загрузка процессора
+        и памяти остаются настоящими, их продолжает присылать телеметрия.
+        Вызывается только инструментом снимков (tools/make_screenshots.py).
+        """
+        self._demo = True
+        if not self._gpu_ready or self._gpu is None:
+            self._gpu_ready = True
+            self._gpu = 38.0
+        self._temp_ready = True
+        self._gpu_temp = 61.0
+        self._refresh_rows()
+        self._push_to_hud()
+        self._refresh_page_values()
+        self._refresh_status()
+        return True
 
     def screenshot_targets(self):
         """Оверлей для снимков в README (см. tools/make_screenshots.py).

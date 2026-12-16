@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -39,7 +40,7 @@ from PySide6.QtWidgets import (
 
 from core.config import CONFIG
 from core.logger import log
-from core.paths import DOWNLOADS, QUARANTINE_DIR, RECENT_DIR
+from core.paths import APP_DATA, DOWNLOADS, QUARANTINE_DIR, RECENT_DIR
 from plugins.base import SentinelPlugin
 from shiboken6 import isValid
 
@@ -69,6 +70,50 @@ def _alive(widget) -> bool:
     сообщением «Internal C++ object already deleted».
     """
     return widget is not None and isValid(widget)
+
+
+def _sorter():
+    """Живой объект автосортировщика ядра (или None).
+
+    Нужен, чтобы чистка карантина и буфера не шла вразрез с его циклами:
+    он может прямо сейчас разбирать буфер, и удалённый из-под него файл
+    даст ошибку в журнале программы.
+    """
+    try:
+        from core.sorter import sorter
+
+        return sorter
+    except Exception:
+        return None
+
+
+@contextmanager
+def _sorter_idle():
+    """Не даёт сортировщику трогать папки, пока мы их чистим.
+
+    Берём тот же замок файловых операций, которым пользуется сам
+    сортировщик: пока он в работе, мы ждём (не больше пяти секунд),
+    потом действуем сами. Замок берётся через getattr: если в следующей
+    версии программы его переименуют, плагин продолжит работать — просто
+    без этой защиты, а не с ошибкой.
+    """
+    lock = getattr(_sorter(), "_fs_lock", None)
+    if lock is None:
+        yield False
+        return
+    taken = False
+    try:
+        taken = lock.acquire(timeout=5)
+    except Exception:
+        taken = False
+    try:
+        yield taken
+    finally:
+        if taken:
+            try:
+                lock.release()
+            except Exception:
+                pass
 
 
 def human_bytes(n) -> str:
@@ -264,6 +309,10 @@ class DiskInspectorPlugin(SentinelPlugin):
     HAS_PAGE     = True
     HAS_SETTINGS = True
     HOT_RELOAD   = True
+    # События сортировщика: пока он работает в фоне, цифры на странице
+    # устаревают за минуту. По ним плагин пересканирует папки сам.
+    LISTENS_EVENTS = ["file_sorted", "file_buffered", "duplicate_removed",
+                      "sorter_toggled"]
 
     def __init__(self):
         self._app = None
@@ -274,6 +323,11 @@ class DiskInspectorPlugin(SentinelPlugin):
         self._scan_thread = None
         self._data = {}
         self._theme: dict = {}
+        # Что изменилось у сортировщика с прошлого сканирования и когда
+        # мы сканировали в последний раз: по этим двум числам решается,
+        # нужен ли новый проход (см. on_tick).
+        self._dirty = False
+        self._last_scan_ts = 0.0
 
         self._page = None
         self._disks_host = None
@@ -318,18 +372,38 @@ class DiskInspectorPlugin(SentinelPlugin):
         self._app = None
 
     def on_tick(self):
-        """Раз в минуту обновляем цифры, но только если страница открыта.
+        """Раз в секунду: обновляем цифры, но не чаще раза в 20 секунд.
 
-        Постоянный обход папок в фоне — это чтение диска и нагрузка
-        на него. Пока на страницу не смотрят, данные не нужны.
+        Сортировщик работает сам по себе: он переносит файлы из «Загрузок»
+        в буфер, вызревает их в папки категорий и убирает за собой. Если
+        не слушать его события, страница показывала бы состояние на момент
+        открытия — а это как раз то, ради чего в неё смотрят.
+        Автообход при этом остаётся редким: каждое сканирование — это
+        чтение диска, и гонять его на каждое событие нельзя.
         """
         if self._page is None or not self._page.isVisible():
             return
         if self._scanning:
             return
-        if int(time.time()) % 60 > 2:
+        now = time.time()
+        if self._dirty and now - self._last_scan_ts > 20:
+            self._dirty = False
+            self.scan()
             return
-        self.scan()
+        # Плюс редкий страховочный проход, даже если событий не было:
+        # сортировщик может работать с версией программы, где этих
+        # событий ещё нет.
+        if now - self._last_scan_ts > 120:
+            self.scan()
+
+    def on_event(self, name: str, data: dict):
+        """События сортировщика: помечаем цифры устаревшими.
+
+        Само сканирование запускается из on_tick: здесь мы в потоке
+        шины, и обход папок прямо в обработчике задержал бы того, кто
+        событие испустил.
+        """
+        self._dirty = True
 
     # ── Сканирование ────────────────────────────────────────────────────
     def scan(self):
@@ -453,6 +527,7 @@ class DiskInspectorPlugin(SentinelPlugin):
         with self._lock:
             self._scanning = False
         self._data = data
+        self._last_scan_ts = time.time()
         self._refresh_disks(data.get("disks") or [])
         self._refresh_quarantine(data.get("quarantine") or {})
         self._refresh_recent(data.get("recent") or {})
@@ -460,8 +535,22 @@ class DiskInspectorPlugin(SentinelPlugin):
         if _alive(self._status):
             self._status.setText(
                 f"Обновлено {data.get('at', '—')} · "
-                f"сканирование {data.get('took', 0):.1f} с"
+                f"сканирование {data.get('took', 0):.1f} с · "
+                f"{self._sorter_state()}"
             )
+
+    @staticmethod
+    def _sorter_state() -> str:
+        """Состояние автосортировщика для строки состояния.
+
+        Без него непонятно, отчего цифры меняются сами: буфер и карантин
+        разбирает именно он, и пользователь должен видеть, включён ли он
+        и с каким интервалом.
+        """
+        if not CONFIG.sorter_enabled:
+            return "автосортировщик выключен"
+        interval = int(getattr(CONFIG, "sorter_interval_sec", 60) or 60)
+        return f"автосортировщик включён, цикл каждые {interval} с"
 
     # ── Отрисовка данных ────────────────────────────────────────────────
     def _refresh_disks(self, disks: list):
@@ -759,32 +848,43 @@ class DiskInspectorPlugin(SentinelPlugin):
         freed = 0
         removed = 0
         failed = 0
-        for p in paths:
+        # Пока чистим, сортировщик стоит: он работает с теми же папками,
+        # и удаление файла из-под его цикла — это ошибка в журнале
+        # программы и, хуже того, «воскресший» файл: он успевает уйти
+        # в папку категорий, пока мы считаем, что удалили его.
+        with _sorter_idle() as idle:
+            for p in paths:
+                try:
+                    size = Path(p).stat().st_size
+                    Path(p).unlink()
+                    freed += size
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    failed += 1
+                    log.warn(f"[ДИСК] Файл не удалён: {Path(p).name}: {e}")
+            # Пустые подпапки после чистки убираем: иначе карантин остаётся
+            # набором пустых папок и в отчёте выглядит непустым.
             try:
-                size = Path(p).stat().st_size
-                Path(p).unlink()
-                freed += size
-                removed += 1
-            except FileNotFoundError:
-                continue
-            except OSError as e:
-                failed += 1
-                log.warn(f"[ДИСК] Файл не удалён: {Path(p).name}: {e}")
-        # Пустые подпапки после чистки убираем: иначе карантин остаётся
-        # набором пустых папок и в отчёте выглядит непустым.
-        try:
-            for sub in sorted(root.rglob("*"), reverse=True):
-                if sub.is_dir():
-                    try:
-                        sub.rmdir()
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+                for sub in sorted(root.rglob("*"), reverse=True):
+                    if sub.is_dir():
+                        try:
+                            sub.rmdir()
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        if not idle:
+            log.warn("[ДИСК] Замок сортировщика занять не удалось: "
+                     "чистка прошла без остановки его цикла")
 
         log.ok(f"[ДИСК] Удалено файлов: {removed}, освобождено "
                f"{human_bytes(freed)}"
                + (f", не удалось: {failed}" if failed else ""))
+        # Сканирование сразу: цифры на странице не должны ждать
+        # следующего события сортировщика.
+        self._dirty = False
         self.scan()
 
     # ── Настройки ───────────────────────────────────────────────────────
@@ -940,6 +1040,59 @@ class DiskInspectorPlugin(SentinelPlugin):
             lay.setSpacing(CONFIG.spacing(12))
 
     # ── Служебное ───────────────────────────────────────────────────────
+    def screenshot_seed(self):
+        """Готовит данные для снимка в README.
+
+        Создаёт НАСТОЯЩИЕ файлы в карантине, в буфере сортировщика
+        и в отдельной папке для крупных файлов, затем запускает обычное
+        сканирование. Цифры в кадре — результат работы плагина, просто
+        на подготовленных файлах.
+
+        Безопасно потому, что в сессии снимков %APPDATA% подменён
+        инструментом на временную папку: чужие карантин и «Загрузки»
+        не затрагиваются, а размер файлов задаётся через truncate —
+        диск не забивается гигабайтами нулей.
+        """
+        demo_dir = APP_DATA / "screenshot_demo"
+        demo_dir.mkdir(parents=True, exist_ok=True)
+
+        # (имя, размер в байтах, возраст в днях)
+        quarantine = (
+            ("Подозрительный установщик.exe", 12_400_000, 47),
+            ("setup_(1).tmp", 3_200_000, 33),
+            ("patch_old.dll", 880_000, 21),
+        )
+        recent = (
+            ("лекция по сетям.mp4", 268_000_000, 0.02),
+            ("презентация финал.pptx", 42_000_000, 0.05),
+            ("смета.xlsx", 1_800_000, 0.08),
+        )
+        big = (
+            ("фильм 1080p.mkv", 1_920_000_000, 62),
+            ("образ системы.iso", 640_000_000, 118),
+            ("архив проектов.zip", 214_000_000, 9),
+        )
+        for folder, specs in ((QUARANTINE_DIR, quarantine),
+                              (RECENT_DIR, recent),
+                              (demo_dir, big)):
+            for name, size, days in specs:
+                path = folder / name
+                try:
+                    with open(path, "wb") as f:
+                        f.truncate(size)
+                    stamp = time.time() - days * 86400
+                    os.utime(path, (stamp, stamp))
+                except OSError as e:
+                    log.warn(f"[ДИСК] Демонстрационный файл не создан: {e}")
+
+        # Крупные файлы ищем и во второй папке: в настоящих «Загрузках»
+        # на машине снимка их может не быть вовсе, и список был бы пуст.
+        state = self._cfg()
+        state["extra_dir"] = str(demo_dir)
+        CONFIG.save()
+        self.scan()
+        return True
+
     @staticmethod
     def _cfg() -> dict:
         return CONFIG.plugin_state(FILENAME)

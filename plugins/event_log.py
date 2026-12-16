@@ -726,6 +726,38 @@ class EventLogPlugin(SentinelPlugin):
             lay.setSpacing(CONFIG.spacing(14))
 
     # ── Служебное ──────────────────────────────────────────────────────
+    def screenshot_seed(self):
+        """Наполняет ленту для снимка в README.
+
+        События отправляются в шину ядра по-настоящему: плагин принимает
+        их своим обычным обработчиком, пишет в файл и считает итоги дня.
+        В кадре — настоящий результат работы, а не нарисованные числа.
+        Вызывается только инструментом снимков (tools/make_screenshots.py).
+        """
+        from core.event_bus import bus
+
+        # Путь в демонстрационных событиях безличный: в ленте видно
+        # только имя файла, а полный путь попадает в подсказку строки.
+        base = "C:\\Users\\username\\Downloads\\"
+        events = (
+            ("file_sorted", {"path": base + "Квартальный отчёт за март.xlsx",
+                             "category": "Документы и Таблицы", "ext": ".xlsx"}),
+            ("file_sorted", {"path": base + "обложка проекта.png",
+                             "category": "Изображения", "ext": ".png"}),
+            ("duplicate_removed", {"path": base + "обложка проекта (1).png",
+                                   "freed": 4_512_000}),
+            ("file_sorted", {"path": base + "дистрибутив драйвера.exe",
+                             "category": "Программы и Скрипты", "ext": ".exe"}),
+            ("duplicate_removed", {"path": base + "фильм (копия).mkv",
+                                   "freed": 1_240_000_000}),
+            ("file_sorted", {"path": base + "фотоотчёт.zip",
+                             "category": "Архивы и Образы", "ext": ".zip"}),
+            ("sorter_toggled", {"enabled": True}),
+        )
+        for name, data in events:
+            bus.emit(name, **data)
+        return True
+
     @staticmethod
     def _cfg() -> dict:
         """Состояние плагина в config.json.
