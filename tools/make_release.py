@@ -133,8 +133,15 @@ def run(cmd: list[str], dry: bool, stdin_text: str | None = None) -> int:
                    else shown + "   (заметки — со стандартного ввода)"))
     if dry:
         return 0
-    return subprocess.call(cmd, input=stdin_text,
-                           text=stdin_text is not None)
+    if stdin_text is None:
+        return subprocess.call(cmd)
+    # subprocess.call аргумента input не принимает: заметки идут
+    # через run(), который умеет отдать их на стандартный ввод.
+    # Кодировка задаётся явно: по умолчанию берётся кодировка консоли
+    # (cp1251), а в заметках есть стрелки и тире, которых в ней нет —
+    # выпуск падал с UnicodeEncodeError.
+    return subprocess.run(cmd, input=stdin_text, text=True,
+                          encoding="utf-8", errors="replace").returncode
 
 
 def main() -> int:
