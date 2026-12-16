@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from contextlib import contextmanager
@@ -223,17 +224,25 @@ class _Bar(QWidget):
 
 
 class _DeletePreview(QDialog):
-    """Окно предпросмотра чистки: список файлов и освобождаемый объём."""
+    """Окно предпросмотра: список файлов, объём и выбор действия.
+
+    Действий может быть два. Удаление — единственное, что есть в карантине:
+    файл оттуда уже отложен как подозрительный. У буфера файлы другие —
+    они ещё не разложены, и самый частый случай не «удалить», а «отпустить
+    обратно»: сортировщик унёс из «Загрузок» файл, с которым ещё работают.
+    """
 
     def __init__(self, parent, title: str, subtitle: str, files: list,
-                 theme: dict = None):
+                 theme: dict = None, allow_return: bool = False):
         super().__init__(parent)
         self.setObjectName("Root")
         self.setModal(True)
-        self.setMinimumSize(620, 440)
+        self.setMinimumSize(620, 460)
         self.setWindowTitle(title)
         self._theme = theme or {}
         self.enabled_paths: list = []
+        # Что выбрал пользователь: "cancel", "delete" или "return".
+        self.choice = "cancel"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -288,14 +297,28 @@ class _DeletePreview(QDialog):
         btn_cancel.clicked.connect(self.reject)
         fl.addWidget(btn_cancel)
 
+        if allow_return:
+            btn_back = QPushButton("Вернуть в «Загрузки»")
+            btn_back.setObjectName("GhostBtn")
+            btn_back.setCursor(Qt.PointingHandCursor)
+            btn_back.setToolTip("Файл вернётся в папку «Загрузки» "
+                                "и останется целым")
+            btn_back.setEnabled(bool(files))
+            btn_back.clicked.connect(lambda: self._choose("return"))
+            fl.addWidget(btn_back)
+
         self.btn_ok = QPushButton(f"Удалить: {len(files)}")
         self.btn_ok.setObjectName("DangerBtn")
         self.btn_ok.setCursor(Qt.PointingHandCursor)
         self.btn_ok.setEnabled(bool(files))
-        self.btn_ok.clicked.connect(self.accept)
+        self.btn_ok.clicked.connect(lambda: self._choose("delete"))
         fl.addWidget(self.btn_ok)
 
         outer.addWidget(foot)
+
+    def _choose(self, kind: str):
+        self.choice = kind
+        self.accept()
 
 
 class DiskInspectorPlugin(SentinelPlugin):
@@ -818,10 +841,12 @@ class DiskInspectorPlugin(SentinelPlugin):
             path = QUARANTINE_DIR
         else:
             chosen = list(files)
-            title = "Очистить буфер сортировщика"
+            title = "Что делать с буфером сортировщика"
             subtitle = ("Буфер — временное хранилище: сюда попадают файлы "
-                        "из «Загрузок» на время докачки. Удаление уберёт "
-                        "их окончательно, без карантина.")
+                        "из «Загрузок» на время докачки. «Вернуть в «Загрузки»» "
+                        "отпускает файлы обратно — но сортировщик увидит их "
+                        "снова на следующем цикле. «Удалить» убирает их "
+                        "окончательно, без карантина.")
             path = RECENT_DIR
 
         if not chosen:
@@ -839,10 +864,61 @@ class DiskInspectorPlugin(SentinelPlugin):
             )
             return
 
-        dlg = _DeletePreview(self._page, title, subtitle, chosen, self._theme)
+        dlg = _DeletePreview(self._page, title, subtitle, chosen, self._theme,
+                             allow_return=(which == "recent"))
         if dlg.exec() != QDialog.Accepted:
             return
-        self._delete_files(path, dlg.enabled_paths)
+        if dlg.choice == "return":
+            self._return_files(dlg.enabled_paths)
+        else:
+            self._delete_files(path, dlg.enabled_paths)
+
+    @staticmethod
+    def _unique_target(folder: Path, name: str) -> Path:
+        """Имя, которого в папке ещё нет.
+
+        Без этого возврат файла с существующим именем перезаписал бы
+        тот файл, что уже лежит в «Загрузках».
+        """
+        target = folder / name
+        if not target.exists():
+            return target
+        stem, suffix = Path(name).stem, Path(name).suffix
+        i = 1
+        while True:
+            candidate = folder / f"{stem} ({i}){suffix}"
+            if not candidate.exists():
+                return candidate
+            i += 1
+
+    def _return_files(self, paths: list):
+        """Возвращает файлы из буфера в «Загрузки».
+
+        Сортировщик при этом стоит: без этого он может держать файл
+        открытым. Куда файл попадёт дальше — его дело: буфер для того
+        и нужен, чтобы дожидаться, пока файл перестанет меняться,
+        а потом уехать в папку категории.
+        """
+        moved = 0
+        failed = 0
+        with _sorter_idle():
+            for p in paths:
+                src = Path(p)
+                try:
+                    target = self._unique_target(DOWNLOADS, src.name)
+                    shutil.move(str(src), str(target))
+                    moved += 1
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    failed += 1
+                    log.warn(f"[ДИСК] Файл не возвращён: {src.name}: {e}")
+
+        if moved:
+            log.ok(f"[ДИСК] Возвращено в «Загрузки»: {moved}"
+                   + (f", не удалось: {failed}" if failed else ""))
+        self._dirty = False
+        self.scan()
 
     def _delete_files(self, root: Path, paths: list):
         freed = 0
