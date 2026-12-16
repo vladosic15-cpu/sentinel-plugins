@@ -200,17 +200,29 @@ def main() -> int:
         print(f"  {repo_url}/releases/latest/download/{it['file'].name}")
 
     print()
-    # Если тег уже существует — не падаем, а догружаем файлы поверх:
-    # повторный выпуск после правки описания должен работать.
+    # Если выпуск уже есть — не падаем, а догружаем файлы поверх:
+    # повторный выпуск после правки плагина должен работать.
+    #
+    # Существование проверяется на СЕРВЕРЕ, а не по локальным ссылкам:
+    # выпуск создаётся на GitHub, и локально тега может не быть вовсе —
+    # тогда повторный запуск пытался бы создать его заново и падал
+    # с «release already exists», а файлы в выпуске оставались бы старыми.
     # Заметки передаются через стандартный ввод (--notes-file -):
     # многострочный текст в аргументе командной строки Windows калечится
     # кодировкой консоли, а файл пришлось бы создавать и убирать.
-    has_tag = subprocess.run(
-        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{args.tag}"],
-        cwd=str(REPO), capture_output=True, text=True,
-    ).returncode == 0
+    has_release = False
+    if gh is not None:
+        probe = subprocess.run([gh, "release", "view", args.tag],
+                               cwd=str(REPO), capture_output=True,
+                               text=True, encoding="utf-8",
+                               errors="replace")
+        has_release = probe.returncode == 0
+    if not has_release:
+        has_release = subprocess.run(
+            ["git", "rev-parse", "-q", "--verify", f"refs/tags/{args.tag}"],
+            cwd=str(REPO), capture_output=True, text=True).returncode == 0
 
-    if has_tag:
+    if has_release:
         code = run([gh or "gh", "release", "upload", args.tag, *files,
                     "--clobber"], args.dry_run)
         code2 = run([gh or "gh", "release", "edit", args.tag,
